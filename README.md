@@ -1,81 +1,79 @@
 # WayDesk
 
-Low-latency remote desktop for Wayland, built with Go.
+Remote desktop for Linux Wayland sessions, written in Go. It captures one monitor through the XDG Desktop Portal and streams it to a browser over WebRTC with H.264 encoding. Mouse and keyboard input go back over a data channel and are replayed through virtual uinput devices.
 
-WayDesk uses the **XDG Desktop Portal** (D-Bus) for secure screen capture negotiation and **PipeWire** for zero-copy frame delivery — the only officially supported path under Wayland's security model.
+## Problem
 
-## Architecture
+Most remote desktop tools were built for X11. On Wayland, applications can't read the screen or inject input directly. Screen capture has to go through the XDG Desktop Portal and PipeWire, and input needs a separate route. Some portal backends also return incomplete data. On Hyprland, for example, every monitor reports position `0,0`, so clicks land on the wrong screen.
+
+## How it works
 
 ```
-┌────────────────────────────────────────────────┐
-│                   WayDesk                      │
-│                                                │
-│  cmd/waydesk/       ← Entry point              │
-│  internal/portal/   ← D-Bus portal client      │
-│                                                │
-│  (planned)                                     │
-│  internal/capture/  ← PipeWire frame consumer  │
-│  internal/encode/   ← GPU encoding (NVENC)     │
-│  internal/net/      ← WebRTC (pion/webrtc)     │
-│  internal/input/    ← libei / uinput           │
-└────────────────────────────────────────────────┘
+ Wayland compositor
+        │  XDG Desktop Portal (D-Bus): CreateSession → SelectSources → Start → OpenPipeWireRemote
+        ▼
+ PipeWire fd + node id
+        │
+        ▼
+ GStreamer: pipewiresrc → nvh264enc (low-latency, CBR) → h264parse → appsink
+        │  H.264 access units
+        ▼
+ pion/webrtc video track ──────────────►  Browser (built-in HTML player)
+                                               │
+ uinput virtual keyboard / mouse / touchpad ◄──┘  DataChannel "control" (JSON input events)
 ```
 
-### Current Implementation (Phase 1)
+| Package | Responsibility |
+|---|---|
+| `internal/portal` | D-Bus client for the ScreenCast portal: session setup, source selection, PipeWire fd |
+| `internal/capture` | GStreamer pipeline from PipeWire to hardware H.264 (NVENC) |
+| `internal/net` | WebRTC session (pion), HTTP signaling server on `:8080`, embedded browser player |
+| `internal/input` | Virtual keyboard, relative mouse and an absolute "touchpad" for click positioning (uinput) |
+| `internal/ui` | GTK3 layer-shell overlay that draws the remote cursor on the shared monitor |
+| `cmd/waydesk` | Wiring, signal handling, graceful shutdown |
 
-The initial skeleton handles the XDG Desktop Portal ScreenCast handshake:
+### Problems I solved along the way
 
-1. **D-Bus session** — Connects to the session bus via `godbus/dbus/v5`
-2. **CreateSession** — Establishes a portal ScreenCast session
-3. **SelectSources** — Triggers the compositor's screen picker dialog
-4. **Start** — Begins the cast; retrieves PipeWire stream node IDs
-5. **OpenPipeWireRemote** — Obtains the PipeWire file descriptor for frame access
+- **Multi-second video delay.** Pion computes RTP timestamps from the wall clock when no sample duration is given. With the variable frame rate PipeWire produces, those timestamps jumped and the browser's jitter buffer grew to about 6 seconds. Writing each sample with a fixed 16 ms duration (about 60 fps) brought it back to real time (`internal/net/webrtc.go`).
+- **Wrong monitor offsets on Hyprland.** `xdg-desktop-portal-hyprland` reports `0,0` for every monitor. WayDesk matches the stream size against `hyprctl monitors -j` to find the real offset, so remote clicks land on the right screen.
+- **Absolute clicks with uinput.** A relative mouse can't land on an exact pixel. WayDesk creates a virtual touchpad that covers the whole desktop. It maps normalized browser coordinates to stream pixels, adds the monitor offset, and moves the cursor there.
+- **Threading.** GTK needs the main OS thread. The portal, capture and WebRTC code runs in its own goroutine and shuts down cleanly on SIGINT/SIGTERM through a shared context.
 
-## Prerequisites
+## Running
 
-Arch Linux packages:
+Requirements: Linux with a Wayland compositor, PipeWire, xdg-desktop-portal plus a backend for your compositor, GStreamer with `nvh264enc` (NVIDIA GPU), GTK3 and gtk-layer-shell, write access to `/dev/uinput`, and Go 1.26 or newer.
 
 ```bash
-sudo pacman -S xdg-desktop-portal pipewire go
-# Plus one backend for your compositor:
-# GNOME:     xdg-desktop-portal-gnome
-# KDE:       xdg-desktop-portal-kde
-# Hyprland:  xdg-desktop-portal-hyprland
-# wlroots:   xdg-desktop-portal-wlr
+make build                 # → bin/waydesk
+./bin/waydesk              # pick a monitor in the portal dialog
+./bin/waydesk -log-format json -timeout 30s
 ```
 
-## Build & Run
+Then open `http://<host-lan-ip>:8080` from another device on the same network.
 
-```bash
-make build    # → bin/waydesk
-make run      # Build + run
-make vet      # Static analysis
-make fmt      # Format code
-make clean    # Remove artifacts
-```
+## Status
 
-### Usage
+Working on my setup (Hyprland + NVIDIA):
 
-```bash
-./bin/waydesk                          # Default: text logs, 60s timeout
-./bin/waydesk -log-format json         # JSON structured logs
-./bin/waydesk -timeout 30s             # Custom portal timeout
-```
+- Portal handshake
+- Hardware-encoded H.264 stream to the browser
+- Mouse, wheel and keyboard input
+- Cursor overlay
 
-When launched, WayDesk will:
-1. Open your compositor's screen sharing dialog
-2. Print the PipeWire node ID(s) and FD
-3. Wait for `Ctrl+C`, then close the session cleanly
+Known limitations:
 
-## Roadmap
+- **No authentication or encryption on the signaling page.** Anyone on the same network who can reach port 8080 can view and control the desktop. Use it only on a trusted LAN.
+- NVIDIA only (`nvh264enc`). A VA-API / software encoder fallback is not implemented.
+- Monitor offset detection and desktop size use `hyprctl`, so other compositors fall back to `0,0` and 1920×1080.
+- One viewer at a time, one monitor per session.
+- No automated tests yet.
 
-| Phase | Component | Description |
-|-------|-----------|-------------|
-| ✅ 1 | Portal | XDG Desktop Portal ScreenCast handshake |
-| 🔲 2 | Capture | PipeWire frame consumer via `libpipewire` (cgo) |
-| 🔲 3 | Encode | GPU encoding — NVENC / VA-API via FFmpeg |
-| 🔲 4 | Network | WebRTC P2P via `pion/webrtc` |
-| 🔲 5 | Input | Remote input simulation — `libei` / `uinput` |
+Planned:
+
+- A token on the signaling endpoint
+- VA-API / x264 fallback
+- Portal RemoteDesktop / libei input instead of raw uinput
+- Tests for coordinate mapping and the portal response parsing
 
 ## License
 
